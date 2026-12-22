@@ -688,7 +688,7 @@ footer.site-footer strong{color:#8beaff}
     </div>
   </section>
   
-<div id="catalog"><section class="category-section" id="cat-hot"><h2 class="category-title"><span class="cat-ico" style="background:linear-gradient(135deg,#ff9a2e,#f04800)"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22c4 0 7-2.7 7-6.8 0-4.2-3.2-6.4-4.2-10.2-2.3 1.6-3.3 3.6-3.3 5.6-1.3-.8-2-2.2-2-3.6C7 9 5 11.6 5 15.2 5 19.3 8 22 12 22z" fill="#fff" stroke="none"></path></svg></span>Ứng Dụng Mới</h2>
+<div id="catalog"><section class="category-section" id="cat-hot"><h2 class="category-title"><span class="cat-ico" style="background:linear-gradient(135deg,#ff9a2e,#f04800)"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22c4 0 7-2.7 7-6.8 0-4.2-3.2-6.4-4.2-10.2-2.3 1.6-3.3 3.6-3.3 5.6-1.3-.8-2-2.2-2-3.6C7 9 5 11.6 5 15.2 5 19.3 8 22 12 22z" fill="#fff" stroke="none"></path></svg></span>Ứng Dụng Hot</h2>
 <div class="grid">
 <a class="app-tile" href="https://github.com/kenyvinh81/kn/releases/download/app/vietmitv.apk" download="VietMITV.apk" aria-label="Tải về VietMITV"><img class="app-icon" src="icons/app-vietmitv.png" alt="" loading="lazy"><span class="title-app">VietMITV</span><span class="download-count">0 lượt tải</span><span class="dl-hint">⬇ Bấm để tải</span></a>
 <a class="app-tile" href="https://github.com/kenyvinh81/kn/releases/download/app/getout.apk" download="getout.apk" aria-label="Tải về Get Out"><img class="app-icon" src="icons/app-get-out.png" alt="" loading="lazy"><span class="title-app">Get Out</span><span class="download-count">0 lượt tải</span><span class="dl-hint">⬇ Bấm để tải</span></a>
@@ -1049,11 +1049,13 @@ footer.site-footer strong{color:#8beaff}
   });
   filterApps();
 
-  // Đồng bộ lượt tải qua Cloudflare Worker.
-  // Mỗi trình duyệt chỉ ghi nhận một lượt/app trong 30 phút để tránh bấm lặp.
+  // Đồng bộ số lượt tải từ Cloudflare Worker.
+  // Chỉ đọc GET; không tự cộng lượt tải khi người dùng click liên kết.
   const downloadApi = API;
   const countCacheKey = "kenyvinh-download-counts-v1";
+  const refreshInterval = 20000; // Tự đồng bộ mỗi 20 giây
   let downloadCounts = {};
+  let countRequestRunning = false;
   try {
     downloadCounts = JSON.parse(safeStorage.get(countCacheKey) || "{}") || {};
   } catch (_) {
@@ -1062,77 +1064,102 @@ footer.site-footer strong{color:#8beaff}
 
   function renderCount(tile, value) {
     const count = tile.querySelector(".download-count");
-    if (count) count.textContent = `${numberFormat.format(Math.max(0, Number(value) || 0))} lượt tải`;
+    const number = Number(value);
+    if (count && Number.isFinite(number) && number >= 0) {
+      count.textContent = `${numberFormat.format(number)} lượt tải`;
+    }
   }
 
   function readCountPayload(data) {
     if (!data || typeof data !== "object") return null;
-    const source = data.counts || data.downloads || data.stats || data;
+    const source = data.counts || data.downloads || data.stats || data.data || data;
+    if (Array.isArray(source)) {
+      const mapped = {};
+      source.forEach(item => {
+        if (!item || typeof item !== "object") return;
+        const key = item.key || item.id || item.slug || item.filename || item.file || item.name || item.app;
+        const value = item.count ?? item.downloads ?? item.total ?? item.download_count;
+        if (key != null && value != null) mapped[String(key)] = value;
+      });
+      return mapped;
+    }
     return source && typeof source === "object" ? source : null;
   }
 
-  // Lấy số liệu chung từ máy chủ để mọi khách truy cập thấy cùng một con số.
-  fetchWithTimeout(downloadApi, { method: "GET", cache: "no-store" })
-    .then(response => response.ok ? response.json() : null)
-    .then(data => {
+  function normalizeCountKey(value) {
+    return String(value || "").toLowerCase().trim()
+      .replace(/^.*\//, "")
+      .replace(/\.(apk|zip|exe)$/i, "")
+      .replace(/[^a-z0-9]+/g, "");
+  }
+
+  function findCount(counts, tile) {
+    const fileKey = appKey(tile);
+    const name = tile.querySelector(".title-app")?.textContent || "";
+    const candidates = [fileKey, fileKey.replace(/-apk$/, ""), name];
+    const entries = Object.entries(counts);
+    for (const candidate of candidates) {
+      if (Object.prototype.hasOwnProperty.call(counts, candidate)) return counts[candidate];
+      const normalized = normalizeCountKey(candidate);
+      const match = entries.find(([key]) => normalizeCountKey(key) === normalized);
+      if (match) return match[1];
+    }
+    return undefined;
+  }
+
+  async function refreshDownloadCounts() {
+    if (countRequestRunning || document.visibilityState === "hidden") return;
+    countRequestRunning = true;
+    try {
+      const response = await fetchWithTimeout(downloadApi, {
+        method: "GET",
+        cache: "no-store",
+        headers: { "Accept": "application/json", "Cache-Control": "no-cache" }
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
       const counts = readCountPayload(data);
-      if (!counts) return;
+      if (!counts) throw new Error("API không trả về dữ liệu lượt tải hợp lệ");
+
       tiles.forEach(tile => {
         const key = appKey(tile);
-        const value = counts[key] ?? counts[tile.querySelector(".title-app")?.textContent || ""];
-        if (value !== undefined && Number.isFinite(Number(value))) {
+        const value = findCount(counts, tile);
+        if (value !== undefined && Number.isFinite(Number(value)) && Number(value) >= 0) {
           downloadCounts[key] = Number(value);
           renderCount(tile, value);
+        } else if (downloadCounts[key] !== undefined) {
+          renderCount(tile, downloadCounts[key]);
         }
       });
       safeStorage.set(countCacheKey, JSON.stringify(downloadCounts));
-    })
-    .catch(() => {
-      // Nếu máy chủ tạm thời không phản hồi, vẫn hiển thị số đã lưu trên thiết bị.
-      tiles.forEach(tile => renderCount(tile, downloadCounts[appKey(tile)] || 0));
-    });
+    } catch (error) {
+      // Khi API tạm lỗi, giữ số liệu gần nhất; lần đồng bộ sau sẽ thử lại.
+      tiles.forEach(tile => {
+        const cached = downloadCounts[appKey(tile)];
+        if (cached !== undefined) renderCount(tile, cached);
+      });
+      console.warn("KenyVinh: không thể đồng bộ lượt tải:", error);
+    } finally {
+      countRequestRunning = false;
+    }
+  }
 
+  // Hiển thị cache ngay, sau đó lấy số mới từ máy chủ.
   tiles.forEach(tile => {
-    const key = appKey(tile);
-    renderCount(tile, downloadCounts[key] || 0);
-
+    const cached = downloadCounts[appKey(tile)];
+    if (cached !== undefined) renderCount(tile, cached);
     tile.addEventListener("click", () => {
       const name = tile.querySelector(".title-app")?.textContent || "ứng dụng";
       showToast(`Đang mở liên kết tải ${name}…`);
-
-      const dedupeKey = `kenyvinh-dl-${key}`;
-      const lastSent = Number(safeStorage.get(dedupeKey) || 0);
-      if (!key || Date.now() - lastSent < dedupeWindow) return;
-
-      // Gửi sự kiện tải lên Worker. Chỉ tăng giao diện khi máy chủ xác nhận.
-      fetchWithTimeout(downloadApi, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          app: key,
-          appId: key,
-          appName: name,
-          visitorId
-        }),
-        keepalive: true
-      })
-      .then(async response => {
-        if (!response.ok) throw new Error("Không ghi nhận được lượt tải");
-        let data = null;
-        try { data = await response.json(); } catch (_) {}
-        const counts = readCountPayload(data);
-        const serverValue = counts && (counts[key] ?? counts[name]);
-        downloadCounts[key] = Number.isFinite(Number(serverValue))
-          ? Number(serverValue)
-          : (downloadCounts[key] || 0) + 1;
-        safeStorage.set(countCacheKey, JSON.stringify(downloadCounts));
-        safeStorage.set(dedupeKey, String(Date.now()));
-        renderCount(tile, downloadCounts[key]);
-      })
-      .catch(() => {
-        showToast("Chưa cập nhật được lượt tải. Vui lòng thử lại sau.");
-      });
     });
+  });
+
+  refreshDownloadCounts();
+  // Tự cập nhật khi số lượt tải thay đổi ở máy chủ.
+  setInterval(refreshDownloadCounts, refreshInterval);
+  window.addEventListener("focus", refreshDownloadCounts);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") refreshDownloadCounts();
   });
 
   // Dialogs: support click-outside, close buttons, and safe opening.

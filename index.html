@@ -1233,5 +1233,255 @@ footer.site-footer strong{color:#8beaff}
 })();
 </script>
 
+<div class="download-toast glass" role="status" id="download-toast" hidden="">Đang chuẩn bị tải…</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const API = "https://kenyvinh-download.workers.dev/app-downloads";
+  const catalog = document.getElementById("catalog");
+  const search = document.getElementById("app-search");
+  const status = document.getElementById("search-status");
+  const toast = document.getElementById("download-toast");
+  const numberFormat = new Intl.NumberFormat("vi-VN");
+  const requestTimeout = 6500;
+  const dedupeWindow = 30 * 60 * 1000;
+  let toastTimer;
+
+  const safeStorage = {
+    get(key) { try { return localStorage.getItem(key); } catch (_) { return null; } },
+    set(key, value) { try { localStorage.setItem(key, value); } catch (_) {} }
+  };
+
+  function createId() {
+    if (window.crypto && typeof crypto.randomUUID === "function") {
+      try { return crypto.randomUUID(); } catch (_) {}
+    }
+    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => {
+      const r = Math.random() * 16 | 0;
+      return (c === "x" ? r : (r & 3 | 8)).toString(16);
+    });
+  }
+
+  let visitorId = safeStorage.get("kenyvinh-download-visitor");
+  if (!visitorId) {
+    visitorId = createId();
+    safeStorage.set("kenyvinh-download-visitor", visitorId);
+  }
+
+  function appKey(anchor) {
+    try {
+      const url = new URL(anchor.href, location.href);
+      const file = decodeURIComponent(url.pathname.split("/").pop() || "");
+      return file.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function fetchWithTimeout(url, options = {}) {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), requestTimeout) : null;
+    if (controller) options.signal = controller.signal;
+    return fetch(url, options).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  }
+
+  function showToast(message) {
+    toast.textContent = message;
+    toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toast.hidden = true; }, 3200);
+  }
+
+  // Search all categories without destroying the original catalog or download URLs.
+  const sections = [...catalog.querySelectorAll(".category-section")];
+  const tiles = [...catalog.querySelectorAll(".app-tile")];
+
+  function filterApps() {
+    const query = (search.value || "").trim().toLocaleLowerCase("vi");
+    let visible = 0;
+
+    sections.forEach(section => {
+      let sectionVisible = 0;
+      section.querySelectorAll(".app-tile").forEach(tile => {
+        const name = tile.querySelector(".title-app")?.textContent || "";
+        const matches = !query || name.toLocaleLowerCase("vi").includes(query);
+        tile.hidden = !matches;
+        if (matches) {
+          visible++;
+          sectionVisible++;
+        }
+      });
+      section.hidden = sectionVisible === 0;
+    });
+
+    status.textContent = query
+      ? `Tìm thấy ${numberFormat.format(visible)} ứng dụng phù hợp`
+      : `Đang hiển thị ${numberFormat.format(visible)} mục ứng dụng`;
+  }
+
+  search.addEventListener("input", filterApps);
+  search.addEventListener("keydown", event => {
+    if (event.key === "Escape") {
+      search.value = "";
+      filterApps();
+      search.blur();
+    }
+  });
+  filterApps();
+
+  // Refresh download counts from the existing API. If it is unavailable,
+  // the locally displayed catalog remains usable.
+  const uniqueEntries = new Map();
+  tiles.forEach(tile => {
+    const key = appKey(tile);
+    if (key && !uniqueEntries.has(key)) {
+      uniqueEntries.set(key, {
+        key,
+        name: tile.querySelector(".title-app")?.textContent || "Ứng dụng",
+        countNodes: []
+      });
+    }
+    if (key) uniqueEntries.get(key).countNodes.push(tile.querySelector(".download-count"));
+  });
+
+  function renderCount(entry, value) {
+    const safeCount = Math.max(0, Math.floor(Number(value) || 0));
+    const label = numberFormat.format(safeCount) + " lượt tải";
+    entry.countNodes.forEach(node => { if (node) node.textContent = label; });
+    entry.currentCount = safeCount;
+  }
+
+  fetchWithTimeout(API)
+    .then(response => {
+      if (!response.ok) throw new Error("Không thể tải thống kê");
+      return response.json();
+    })
+    .then(data => {
+      const counts = data && data.counts && typeof data.counts === "object" ? data.counts : {};
+      uniqueEntries.forEach(entry => {
+        if (Object.prototype.hasOwnProperty.call(counts, entry.key) &&
+            Number.isFinite(Number(counts[entry.key]))) {
+          renderCount(entry, counts[entry.key]);
+        } else {
+          const node = entry.countNodes.find(Boolean);
+          const fallback = node ? Number((node.textContent || "").replace(/[^0-9]/g, "")) : 0;
+          entry.currentCount = Number.isFinite(fallback) ? fallback : 0;
+        }
+      });
+    })
+    .catch(() => {
+      uniqueEntries.forEach(entry => {
+        const node = entry.countNodes.find(Boolean);
+        const fallback = node ? Number((node.textContent || "").replace(/[^0-9]/g, "")) : 0;
+        entry.currentCount = Number.isFinite(fallback) ? fallback : 0;
+      });
+    });
+
+  // Ghi nhận lượt bấm tải: cập nhật giao diện tức thì, sau đó đồng bộ số liệu từ Worker.
+  tiles.forEach(tile => {
+    tile.addEventListener("click", () => {
+      const key = appKey(tile);
+      const entry = uniqueEntries.get(key);
+      const name = tile.querySelector(".title-app")?.textContent || "ứng dụng";
+      showToast(`Đang chuẩn bị tải ${name}…`);
+      if (!key || !entry) return;
+
+      const storageKey = "kenyvinh-download:" + key;
+      const lastCounted = Number(safeStorage.get(storageKey) || 0);
+      if (Date.now() - lastCounted < dedupeWindow) return;
+
+      renderCount(entry, (Number(entry.currentCount) || 0) + 1);
+      safeStorage.set(storageKey, String(Date.now()));
+
+      fetchWithTimeout(API + "/" + encodeURIComponent(key), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ visitorId })
+      }).then(response => {
+        if (!response.ok) throw new Error("Không thể cập nhật lượt tải");
+        return response.json();
+      }).then(data => {
+        if (data && Number.isFinite(Number(data.count))) renderCount(entry, data.count);
+      }).catch(() => {
+        // APK vẫn tải bình thường nếu dịch vụ thống kê tạm thời lỗi.
+        safeStorage.set(storageKey, "0");
+      });
+    });
+  });
+
+  // Dialogs: support click-outside, close buttons, and safe opening.
+  document.querySelectorAll("[data-open]").forEach(button => {
+    button.addEventListener("click", () => {
+      const dialog = document.getElementById(button.dataset.open);
+      if (dialog && typeof dialog.showModal === "function" && !dialog.open) dialog.showModal();
+    });
+  });
+
+  document.querySelectorAll("[data-close]").forEach(button => {
+    button.addEventListener("click", () => button.closest("dialog")?.close());
+  });
+
+  document.querySelectorAll("dialog").forEach(dialog => {
+    dialog.addEventListener("click", event => {
+      if (event.target === dialog) dialog.close();
+    });
+  });
+
+  // Keep the header readable while scrolling.
+  const updateScrollState = () => document.body.classList.toggle("scrolled", window.scrollY > 8);
+  window.addEventListener("scroll", updateScrollState, { passive: true });
+  updateScrollState();
+
+  // Fullscreen support is optional and hidden when unavailable.
+  const fullscreenButton = document.getElementById("fullscreen");
+  const root = document.documentElement;
+  if (fullscreenButton) {
+    fullscreenButton.hidden = !(document.fullscreenEnabled && root.requestFullscreen);
+    fullscreenButton.addEventListener("click", () => {
+      const action = document.fullscreenElement
+        ? document.exitFullscreen()
+        : root.requestFullscreen();
+      if (action && typeof action.catch === "function") action.catch(() => {});
+    });
+  }
+
+  // Arrow-key navigation for Android TV remotes and keyboards.
+  document.addEventListener("keydown", event => {
+    const current = event.target.closest?.(".app-tile");
+    const direction = {
+      ArrowLeft: [-1, 0], ArrowRight: [1, 0],
+      ArrowUp: [0, -1], ArrowDown: [0, 1]
+    }[event.key];
+
+    if (!current || !direction || document.querySelector("dialog[open]")) return;
+
+    const origin = current.getBoundingClientRect();
+    let best = null;
+    let bestScore = Infinity;
+
+    document.querySelectorAll(".app-tile:not([hidden])").forEach(candidate => {
+      if (candidate === current) return;
+      const rect = candidate.getBoundingClientRect();
+      const dx = (rect.left + rect.right - origin.left - origin.right) / 2;
+      const dy = (rect.top + rect.bottom - origin.top - origin.bottom) / 2;
+      const primary = dx * direction[0] + dy * direction[1];
+      const cross = Math.abs(dx * direction[1] + dy * direction[0]);
+      if (primary <= 8 || (direction[0] !== 0 && cross > origin.height * 0.65)) return;
+      const score = primary + cross * 2.2;
+      if (score < bestScore) { best = candidate; bestScore = score; }
+    });
+
+    if (best) {
+      event.preventDefault();
+      best.focus();
+      best.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  });
+})();
+</script>
 
 </body></html>
